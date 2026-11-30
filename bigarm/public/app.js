@@ -1,4 +1,4 @@
-import { MOVES, EQUIPMENT, RESOURCE_NAMES, BASE_RESOURCE_NAMES, availableMoves } from '/rules/engine.js';
+import { MOVES, EQUIPMENT, RESOURCE_NAMES, BASE_RESOURCE_NAMES, availableMoves, shieldLabel } from '/rules/engine.js';
 import { searchMoves, blessingTotal, blessingLimit, combatChanges, statusRound } from '/interaction.js';
 
 const $ = selector => document.querySelector(selector);
@@ -9,7 +9,10 @@ const ui = { move: 'basicB', targets: [], search: '', direction: 'clockwise', bl
 let composing = false, feedback = [], feedbackId = 0, feedbackTimer;
 let punchFx = [], punchFxId = 0, punchStamp = '';
 let basicFx = [], basicFxId = 0;
+let delayedProjectiles = [];
 const BASIC_FX_MOVES = new Set(['basicB', 'basicZ', 'basicF', 'basicY', 'basicS', 'basicC']);
+// 飞行道具：火轮、飞刀、镖的图标从攻击者飞向目标；镖的图案在飞行中自转，火轮与飞刀只按航向定角；飞刀停在目标身前，命中后由扎刀特效接续。
+const PROJECTILE_FX = { fireWheel: { img: '/fx/fireWheel.png' }, flyingKnife: { img: '/fx/flyingKnife.png', stopShort: 100 }, dart: { img: '/fx/dart.png', spin: '-360deg', size: 112 } };
 const spellDescriptions = {
   shock: '指定另一名玩家，移除一件可被小电移除的装备，由受术者选择。自己本回合 2 级免伤。',
   phoenixGuard: '本回合获得 2 级免伤与 2 级免控。', ghostDodge: '使用当回合及下回合拥有超闪防法，共 2 回合；不获得基础超闪，但获得一个幽灵闪招式资源。',
@@ -20,7 +23,7 @@ const spellDescriptions = {
 };
 const specialDescriptions = {
   tripleKick: 'R3 将非指定对手发来的攻击投递改为打回原来源；可被锤锤锤取消，改目标后判互攻，自攻击不与自己抵消。',
-  sunPunch: 'R2 将非指定对手发来的小电、钻心咒反射给原来源；可被锤锤锤取消，不反射 R1 禁法或 R4 打落。',
+  sunPunch: 'R2 将非指定对手发来的有害独立法术（小电、钻心咒、诅咒）反射给原来源；可被锤锤锤取消，不反射 R1 禁法或 R4 打落。',
   ber: '互攻时克制刀。', knife: '真伤绕过普通挡伤盾；普通低点或等点仍可命中，但不能绕过 ber 克制、免疫或防法。', torch: '目标当回合出基础方盾时改为 2 伤害。',
   fireWheel: '两段各 0.5，每段命中（含打盾）获得 1 圆盾。闪只防第一段，圆盾或超闪防两段。',
   quake: '选择一人时点数 15、伤害 1；选择两名不同玩家时点数 7.5、各伤害 1。闪电盾正常免疫地震且不消耗；其他原有盾交互保留。', knifePoint: '互攻时克制成本含大臂的攻击，被其余攻击克制；镜像抵消。',
@@ -42,6 +45,12 @@ function describe(m) {
   if (spellDescriptions[m.id]) return spellDescriptions[m.id];
   if (m.type === 'equipment') {
     const d = EQUIPMENT[m.id];
+    if (d.defense) return `持有时额外获得${RESOURCE_NAMES[d.defense]}防法；实际出对应基础动作时，在回合开始移除此防护器。泡沫盾级，1盾位。`;
+    if (d.frogWard) return '泡沫盾级，1盾位；持有期间使场上出青蛙来了的人自爆。消耗4个青蛙没来招式库存。';
+    if (d.budget !== undefined) return '最多持有1面，1盾位，位于避雷针内侧、普通盾外侧。命中后结算：点数不超过剩余预算时扣预算挡住；超预算则挡一次后消失。使其消失的攻击含刀或剑则继续投递。';
+    if (d.powerBonus) return '泡沫盾级，1盾位；持有时攻击点数+4，两面可叠加为+8。';
+    if (d.powerPerLayer) return '消耗两面真实沉默之盾合成；幽灵盾级，3层，每层增加4攻击点数，剩余盾层数即盾位数。';
+    if (d.immuneShock) return '外层盾，1盾位；持有期间免疫小电，挡一次攻击后消失。';
     return d.producer ? `对应基础动作总共获得 3 个${RESOURCE_NAMES[d.producer]}。每种生产器最多 1 件，生产器总共最多 2 件。`
       : m.id === 'ghost' ? '消耗两面泡沫盾合成三层盾，每掉一层减少一盾位；通常穿泡级扣两层，穿云箭和拳打脚踢另按整盾穿透规则处理。'
       : d.immuneAll ? '免疫未明确无视或穿透雷达的攻击，可被小电移除。'
@@ -50,7 +59,7 @@ function describe(m) {
   }
   return [m.description, specialDescriptions[m.id], m.type === 'attack' && m.duration && '包含施放当回合，之后仍可正常出招；目标死亡则此持续效果消失。'].filter(Boolean).join(' ');
 }
-function cost(m) { return Object.entries(m.cost).map(([k, n]) => `${n} ${RESOURCE_NAMES[k]}`).join(' · ') || (m.id === 'ghost' ? '两面泡沫盾' : '免费'); }
+function cost(m) { return [...Object.entries(m.cost).map(([k, n]) => `${n} ${RESOURCE_NAMES[k]}`), ...Object.entries(m.materials || {}).map(([k, n]) => `${n} 面真实${EQUIPMENT[k].name}`)].join(' · ') || '免费'; }
 function avatar(seat = 0, overlay = '') {
   return `<div class="avatar palette-${seat % 10}">${overlay}<svg viewBox="0 0 120 100" aria-hidden="true"><path d="M18 83C-3 63 8 20 29 19L41 4 51 18Q68 10 87 23L107 17 104 40Q124 87 88 92L32 92Z" fill="currentColor"/><path d="M37 52Q42 45 47 52M73 52Q78 45 83 52" fill="none" stroke="#22301d" stroke-width="5" stroke-linecap="round"/><path d="M52 65Q60 74 70 64" fill="none" stroke="#22301d" stroke-width="4" stroke-linecap="round"/><circle cx="30" cy="65" r="6" fill="#e78d8544"/><circle cx="90" cy="65" r="6" fill="#e78d8544"/></svg></div>`;
 }
@@ -60,9 +69,16 @@ function punchArt(kind) {
   const spikes = kind === 'hit' ? `<g class="spikes"><path d="M 45 33 C 34 25 22 16 13 10 C 26 20 37 29 44 38 Z"/><path d="M 56 27 C 54 17 55 9 59 1 C 62 10 62 18 62 28 Z"/><path d="M 72 31 C 82 23 91 16 100 11 C 90 21 82 28 77 36 Z"/><path d="M 81 45 C 91 43 99 44 106 46 C 99 49 91 50 81 50 Z"/><path d="M 38 44 C 26 43 16 44 7 46 C 16 48 26 49 38 48 Z"/><path d="M 39 29 C 34 21 32 13 31 6 C 36 14 40 22 42 30 Z"/><path d="M 83 34 C 89 29 95 25 101 23 C 95 30 90 35 86 38 Z"/></g>` : '';
   return `<svg viewBox="0 0 120 120" aria-hidden="true">${spikes}${fist}</svg>`;
 }
-// 飞拳轨迹：墨拳沿攻击者到目标的连线飞出，身后拖一道渐隐墨迹。
+// 飞行轨迹：墨拳沿攻击者到目标的连线飞出，身后拖一道渐隐墨迹；火轮/飞刀/镖以图标本体飞行。
 function punchFlights() {
-  return punchFx.filter(f => f.kind === 'fly').map(f => `<span class="punch-trail" data-punch-trail="${f.id}" aria-hidden="true"></span><span class="punch-fx punch-fly" data-punch-flight="${f.id}" aria-hidden="true">${punchArt('cast')}</span>`).join('');
+  return punchFx.filter(f => f.kind === 'fly').map(f => {
+    const trail = `<span class="punch-trail" data-punch-trail="${f.id}" aria-hidden="true"></span>`;
+    if (f.projectile) {
+      const style = `--proj-size: ${f.projectile.size ?? 140}px;${f.projectile.spin ? ` --spin: ${f.projectile.spin};` : ''}`;
+      return `${trail}<span class="punch-fx punch-fly projectile ${f.projectile.spin ? 'spin' : 'aim'}" data-punch-flight="${f.id}" aria-hidden="true" style="${style}"><img src="${f.projectile.img}" alt=""${f.projectile.spin ? ' class="spin"' : ''}></span>`;
+    }
+    return `${trail}<span class="punch-fx punch-fly" data-punch-flight="${f.id}" aria-hidden="true">${punchArt('cast')}</span>`;
+  }).join('');
 }
 function toast(message) { $('#toast').textContent = message; $('#toast').hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { $('#toast').hidden = true; }, 4500); }
 function connected(ok) { $('#connection').classList.toggle('offline', !ok); $('#connection span').textContent = ok ? '实时联机' : '正在重连'; }
@@ -77,7 +93,7 @@ function receive(next) {
   const newRound = next.room?.phase === 'selecting' && (data?.room?.round !== next.room.round || data?.room?.gameNumber !== next.room.gameNumber);
   if (newRound) { ui.move = 'basicB'; ui.targets = []; ui.search = ''; }
   if (data?.room?.pending?.id !== next.room?.pending?.id) ui.blessing = {};
-  if (data?.room?.id !== next.room?.id || data?.room?.gameNumber !== next.room?.gameNumber) { feedback = []; punchFx = []; basicFx = []; }
+  if (data?.room?.id !== next.room?.id || data?.room?.gameNumber !== next.room?.gameNumber) { feedback = []; punchFx = []; basicFx = []; delayedProjectiles = []; }
   const now = Date.now();
   feedback = feedback.filter(f => f.until > now);
   feedback.push(...combatChanges(data?.room, next.room).map(f => ({ ...f, id: ++feedbackId, start: now, until: now + 2400 })));
@@ -89,16 +105,27 @@ function receive(next) {
   if (untils.length) feedbackTimer = setTimeout(() => { const t = Date.now(); feedback = feedback.filter(f => f.until > t); punchFx = punchFx.filter(f => f.until > t); basicFx = basicFx.filter(f => f.until > t); key = ''; render(); }, Math.min(...untils) - now + 20);
   offset = next.serverTime - Date.now(); data = next; connected(true); render();
 }
-// 揭晓回合时：为每记拳生成出招墨拳与飞行轨迹，为每个基础动作在本人头像上盖一枚印记。
-// 只认玩家实际选择的招式，超时自动出的大臂不触发。
+// 揭晓回合时：为每记拳生成出招墨拳与飞行轨迹，为火轮/镖放出图标飞行，为每个基础动作在本人头像上盖一枚印记。
+// 飞刀延迟一回合才攻击：出招回合先记录，下一回合揭晓时再放出飞行，实际命中（含打盾）时钉入目标 1 秒。只认玩家实际选择的招式，超时自动出的大臂不触发。
 function detectActionFx(room, now) {
   if (!room || room.phase !== 'reveal' || !room.actions) return;
   const stamp = `${room.id}:${room.gameNumber}:${room.round}`;
   if (stamp === punchStamp) return;
   punchStamp = stamp;
   const hits = (room.result?.damage || []).filter(d => d.move === 'punch' && d.amount > d.blessing);
+  for (const shot of delayedProjectiles) if (room.round === shot.castRound + 1) {
+    punchFx.push({ id: ++punchFxId, kind: 'fly', fromId: shot.fromId, targetId: shot.targetId, projectile: shot.projectile, start: now + 130, until: now + 2000 });
+    // 被防法防住或被互攻抵消时没有伤害事件，不显示扎刀。
+    if ((room.result?.damage || []).some(d => d.move === 'flyingKnife' && d.amount > d.blessing && d.source === shot.fromId && d.target === shot.targetId)) punchFx.push({ id: ++punchFxId, playerId: shot.targetId, fromId: shot.fromId, kind: 'stuck', start: now + 740, until: now + 1740 });
+  }
+  delayedProjectiles = delayedProjectiles.filter(shot => room.round <= shot.castRound);
   for (const [playerId, action] of Object.entries(room.actions)) {
     if (!action.automatic && BASIC_FX_MOVES.has(action.move)) basicFx.push({ id: ++basicFxId, playerId, move: action.move, start: now + 120, until: now + 1800 });
+    const projectile = PROJECTILE_FX[action.move], projectileTarget = action.targets?.[0];
+    if (projectile && projectileTarget) {
+      if (MOVES[action.move]?.delay) delayedProjectiles.push({ fromId: playerId, targetId: projectileTarget, projectile, castRound: room.round });
+      else punchFx.push({ id: ++punchFxId, kind: 'fly', fromId: playerId, targetId: projectileTarget, projectile, start: now + 130, until: now + 2000 });
+    }
     if (action.move !== 'punch') continue;
     const targetId = action.targets?.[0];
     punchFx.push({ id: ++punchFxId, playerId, kind: 'cast', start: now, until: now + 1600 });
@@ -151,18 +178,28 @@ function seats(room) {
     const m = MOVES[ui.move], canTarget = !room.isSpectator && room.phase === 'selecting' && !room.ownAction && ['single', 'dual', 'splash'].includes(m?.target) && p.id !== data.self.id && p.hp > 0;
     const bubble = action ? `${MOVES[action.move]?.name || ''}${action.targets?.length ? ' → ' + action.targets.map(id => nameOf(id)).join('、') : ''}` : room.submitted.includes(p.id) ? '已锁定' : p.ready ? '已准备' : '';
     const effects = feedback.filter(f => f.playerId === p.id), fx = punchFx.filter(f => f.playerId === p.id);
-    const stamps = basicFx.filter(f => f.playerId === p.id).map(f => `<span class="move-fx" data-basic-fx="${f.id}"><img src="/fx/basic-${f.move.slice(-1).toLowerCase()}.png" alt=""></span>`).join('');
-    return `<button class="seat ${p.id === data.self.id ? 'mine' : ''} ${(p.defeated ?? p.hp <= 0) ? 'dead' : ''} ${selected ? 'selected' : ''} ${canTarget ? 'targetable' : ''} ${effects.some(f => f.kind === 'damage') ? 'taking-damage' : ''} ${fx.some(f => f.kind === 'hit') ? 'punch-target' : ''}" data-act="seat" data-id="${p.id}" data-position="${(index - ownIndex + members.length) % members.length}" data-count="${members.length}" aria-label="${esc(p.name)}，${p.hp} 生命${canTarget ? '，选择目标' : ''}">${bubble ? `<span class="bubble">${esc(bubble)}</span>` : ''}${avatar(p.seat, stamps)}<strong>${p.seat + 1}. ${esc(p.name)}${p.id === data.self.id ? ' · 你' : ''}</strong><span class="vitals">♥ ${p.hp} / ${p.maxHp}${p.resources.Q ? ' · 祝 ' + p.resources.Q : ''}</span><span class="resources">${Object.entries(BASE_RESOURCE_NAMES).filter(([k]) => k !== 'Q').map(([k, name]) => `<span>${name} ${p.resources[k]}</span>`).join('')}</span><span class="equipment-line">${p.shields.map(s => EQUIPMENT[s.type].name).join(' · ') || (p.connected ? '暂无装备' : '暂时离线')}</span><span class="seat-effects">${statusBadges(room, p)}</span>${effects.length ? `<span class="combat-feedback" role="status">${effects.map(f => `<span class="combat-fx ${f.kind}" data-feedback="${f.id}">${esc(f.text)}</span>`).join('')}</span>` : ''}${fx.length ? `<span class="punch-fx-layer" aria-hidden="true">${fx.map(f => `<span class="punch-fx ${f.kind}" data-punch="${f.id}">${punchArt(f.kind)}</span>`).join('')}</span>` : ''}</button>`;
+    // 每个基础招式有专属印记动画：大臂发力、攒聚墨点、圆盾张环、方盾落定、闪疾避、超闪爆闪。
+    const ownStamp = basicFx.find(f => f.playerId === p.id);
+    const stamps = basicFx.filter(f => f.playerId === p.id).map(f => {
+      const letter = f.move.slice(-1).toLowerCase();
+      const dots = letter === 'z' ? [30, 102, 174, 246, 318].map(deg => `<i class="gather-dot" style="--ang: ${deg}deg"></i>`).join('') : '';
+      return `<span class="move-fx fx-${letter}" data-basic-fx="${f.id}">${dots}<img src="/fx/basic-${letter}.png" alt=""></span>`;
+    }).join('');
+    return `<button class="seat ${p.id === data.self.id ? 'mine' : ''} ${(p.defeated ?? p.hp <= 0) ? 'dead' : ''} ${selected ? 'selected' : ''} ${canTarget ? 'targetable' : ''} ${effects.some(f => f.kind === 'damage') ? 'taking-damage' : ''} ${fx.some(f => ['hit', 'stuck'].includes(f.kind)) ? 'punch-target' : ''} ${ownStamp ? `stamp-${ownStamp.move.slice(-1).toLowerCase()}` : ''}" data-act="seat" data-id="${p.id}" data-position="${(index - ownIndex + members.length) % members.length}" data-count="${members.length}" aria-label="${esc(p.name)}，${p.hp} 生命${canTarget ? '，选择目标' : ''}">${bubble ? `<span class="bubble">${esc(bubble)}</span>` : ''}${avatar(p.seat, stamps)}<strong>${p.seat + 1}. ${esc(p.name)}${p.id === data.self.id ? ' · 你' : ''}</strong><span class="vitals">♥ ${p.hp} / ${p.maxHp}${p.resources.Q ? ' · 祝 ' + p.resources.Q : ''}</span><span class="resources">${Object.entries(BASE_RESOURCE_NAMES).filter(([k]) => k !== 'Q').map(([k, name]) => `<span>${name} ${p.resources[k]}</span>`).join('')}</span><span class="equipment-line">${p.shields.map(s => EQUIPMENT[s.type].name).join(' · ') || (p.connected ? '暂无装备' : '暂时离线')}</span><span class="seat-effects">${statusBadges(room, p)}</span>${effects.length ? `<span class="combat-feedback" role="status">${effects.map(f => `<span class="combat-fx ${f.kind}" data-feedback="${f.id}">${esc(f.text)}</span>`).join('')}</span>` : ''}${fx.length ? `<span class="punch-fx-layer" aria-hidden="true">${fx.map(f => f.kind === 'stuck' ? `<span class="punch-fx stuck" data-punch="${f.id}" data-punch-stuck="${f.id}"><img src="/fx/flyingKnife.png" alt=""></span>` : `<span class="punch-fx ${f.kind}" data-punch="${f.id}">${punchArt(f.kind)}</span>`).join('')}</span>` : ''}</button>`;
   }).join('');
 }
 function detail(m) {
   if (!m) return '';
-  return `<b>${esc(m.name)}</b> · ${esc(cost(m))}<p>${esc(describe(m))}</p>${m.type === 'attack' ? `<div class="detail-stats"><span>${m.target === 'dual' ? '7.5 / 单目标15' : m.target === 'path' ? '3、4、5…' : m.power / 10} 点</span><span>${({ single: '单目标', all: '其他所有存活者', dual: '一至两个目标', splash: '主目标及存活邻居', path: '方向路径单体' })[m.target]}</span><span>${m.air ? '可对空' : '不对空'}</span><span>防法：${m.guardRule === 'exceptDodgeAction' ? '除基础闪、超闪外的任意行动' : m.guardRule === 'ZOrSpell' ? '基础攒或纯法术/辅助行动' : m.guardRule === 'nonBasicAction' ? '任意非基础行动' : m.id === 'balance' ? '任意非基础行动' : m.id === 'sixFists' ? '防六拳合一及适用免疫' : [...m.guard].map(k => RESOURCE_NAMES[k]).join(' / ') || '无基础防法'}</span>${m.pierce?.length ? `<span>穿透：${m.pierce.join(' / ').replace('foam', '泡级').replace('electric', '闪级').replace('radar', '雷达')}</span>` : ''}${m.ignore?.length ? `<span>无视：${m.ignore.join(' / ').replace('foam', '泡级').replace('electric', '闪级').replace('radar', '雷达')}</span>` : ''}</div>` : ''}`;
+  if (m.implementationStatus !== 'ready') return `<b>${esc(m.name)}</b> · ${esc(cost(m))}<p class="fine">V3 判定待确认，暂未开放选择。</p><p>${esc(describe(m))}</p>`;
+  const actionGuards = { exceptDodgeAction: '除基础闪、超闪外的任意行动', ZOrSpell: '攒防法或纯法术/辅助行动', COrSpell: '超闪防法或纯法术/辅助行动', nonBasicAction: '任意非基础行动', basicOrAttackOnly: '装备及纯法术/辅助行动；攻击不能直接防住' };
+  const guardText = actionGuards[m.guardRule] || (m.guardByRound ? '各回合依次：' + m.guardByRound.map(g => [...g].map(k => RESOURCE_NAMES[k]).join('/')).join(' → ') : m.id === 'balance' ? '任意非基础行动' : m.id === 'sixFists' ? '防六拳合一及适用免疫' : [...(m.guard || '')].map(k => RESOURCE_NAMES[k]).join(' / ') || '无基础防法');
+  return `<b>${esc(m.name)}</b> · ${esc(cost(m))}<p>${esc(describe(m))}</p>${m.type === 'attack' ? `<div class="detail-stats"><span>${m.target === 'dual' ? '7.5 / 单目标15' : m.target === 'path' ? '3、4、5…' : m.power / 10} 点</span><span>${({ single: '单目标', all: '其他所有存活者', dual: '一至两个目标', splash: '主目标及存活邻居', path: '方向路径单体' })[m.target]}</span><span>${m.air ? '可对空' : '不对空'}</span><span>防法：${guardText}</span>${m.pierce?.length ? `<span>穿透：${m.pierce.join(' / ').replace('foam', '泡级').replace('electric', '闪级').replace('radar', '雷达')}</span>` : ''}${m.ignore?.length ? `<span>无视：${m.ignore.join(' / ').replace('foam', '泡级').replace('electric', '闪级').replace('radar', '雷达')}</span>` : ''}</div>` : ''}`;
 }
 function choicePanel(room) {
   const c = room.pending, mine = c.playerId === data.self.id;
-  const title = { shock: '小电生效 · 选择移除装备', shield: '攻击命中 · 选择承伤护盾', blessing: '回合末 · 分配祝福减伤', discard: '装备超限 · 选择必要弃置' }[c.kind];
+  const title = { shock: '小电生效 · 选择移除装备', shield: '攻击命中 · 选择承伤护盾', healTransfer: '天闪凌云 · 选择减伤与治疗', blessing: '伤害结算 · 选择本次祝福减伤', discard: '装备超限 · 选择必要弃置' }[c.kind];
   if (!mine) return `<section class="panel choice-panel"><h2>${title}</h2><p>等待 ${esc(nameOf(c.playerId))} 完成选择。</p><span class="clock" data-countdown></span></section>`;
+  if (c.kind === 'healTransfer') return `<section class="panel choice-panel"><h2>${title}</h2><p>选整数x=0～3：伤害变为6−2x，你另流失x点体力；${esc(nameOf(c.source))} 回复x血，超上限时提高上限。体力流失不能减免；剩余伤害再处理祝福和诅咒。</p><div class="choice-options">${c.options.map(o => `<button class="choice-option" data-act="choice" data-id="${o.id}">${esc(o.label)}</button>`).join('')}</div></section>`;
   if (c.kind === 'blessing') return `<section class="panel choice-panel blessing-panel"><h2>${title}</h2><p>可用 ${c.budget} 点，剩余 <b id="blessing-left"></b> 点。每次伤害分别减伤，至少保留大于 0 的伤害。</p><form id="blessing"><div class="blessing-events">${c.events.map(e => `<div class="blessing-event" data-event="${e.id}"><div class="blessing-heading"><b>${esc(MOVES[e.move].name)}</b><span>${esc(nameOf(e.source))} → ${e.amount} 伤害</span></div><div class="blessing-controls"><div class="blessing-shortcuts">${[1, 2, 3, 4, 5].map(n => `<button type="button" class="blessing-quick" data-act="bless" data-id="${e.id}" data-value="${n}" aria-label="${esc(MOVES[e.move].name)}减伤${n}点">${n}</button>`).join('')}</div><label>用 <input type="number" inputmode="numeric" name="${e.id}" min="0" max="${blessingLimit(c, ui.blessing, e.id)}" step="1" value="${esc(ui.blessing[e.id] ?? 0)}" required aria-label="${esc(MOVES[e.move].name)}的祝福减伤"> 点</label><button type="button" class="text-button" data-act="bless" data-id="${e.id}" data-value="0">不用</button></div><p class="fine blessing-outcome"></p></div>`).join('')}</div><p id="blessing-error" class="validation-error" role="status"></p><button class="primary-button">确认减伤</button></form></section>`;
   return `<section class="panel choice-panel"><h2>${title}</h2><p>${c.kind === 'discard' ? '每个方案均只弃置恢复上限所必要的装备。' : '从当前合法对象中选择一项，结算会继续。'}</p><div class="choice-options">${c.options.map(o => `<button class="choice-option" data-act="choice" data-id="${esc(o.id)}">${esc(o.label)}</button>`).join('')}</div></section>`;
 }
@@ -207,7 +244,7 @@ function updateBlessingControls() {
       button.hidden = Number(button.dataset.value) > max;
       button.setAttribute('aria-pressed', String(Number(button.dataset.value) === amount));
     }
-    row.querySelector('.blessing-outcome').textContent = legal ? `承受 ${event.amount - amount} 伤害${max === 0 ? ' · 当前无法再减伤' : ''}` : `请输入 0～${max} 的整数`;
+    row.querySelector('.blessing-outcome').textContent = legal ? `承受 ${(event.amount - amount) * (event.multiplier || 1)} 伤害${event.multiplier > 1 ? ' · 诅咒在减伤后翻倍' : ''}${max === 0 ? ' · 当前无法再减伤' : ''}` : `请输入 0～${max} 的整数`;
   }
   $('#blessing-error').textContent = valid ? '' : '减伤不能超过剩余祝福值，也不能将单次伤害减到 0。';
   form.querySelector('[type=submit],button.primary-button').disabled = !valid || busy;
@@ -233,7 +270,7 @@ function positionSeats() {
     el.style.setProperty('--dir-y', (-Math.sin(angle)).toFixed(3));
   }
 }
-// 座位坐标在 positionSeats 之后才确定，飞拳与墨迹按两端座位实时对齐。
+// 座位坐标在 positionSeats 之后才确定，飞拳、墨迹与扎刀按两端座位实时对齐。
 function positionFlights() {
   const arena = $('.arena'); if (!arena) return;
   const center = id => { const seat = arena.querySelector(`.seat[data-id="${id}"]`); return seat ? [parseFloat(seat.style.left) || 0, parseFloat(seat.style.top) || 0] : null; };
@@ -243,15 +280,25 @@ function positionFlights() {
     const from = f && center(f.fromId), to = f && center(f.targetId);
     if (!from || !to) { el.hidden = true; if (trail) trail.hidden = true; continue; }
     const dx = to[0] - from[0], dy = to[1] - from[1], heading = Math.atan2(dy, dx) * 180 / Math.PI;
+    // 飞刀提前停在目标身前，让扎刀动画接续钉入；其余道具飞到目标中心。
+    const dist = Math.hypot(dx, dy) || 1, pull = Math.max(0, Math.min(f.projectile?.stopShort || 0, dist - 60));
+    const endX = dx - dx / dist * pull, endY = dy - dy / dist * pull;
     el.style.left = `${from[0]}px`; el.style.top = `${from[1]}px`;
-    el.style.setProperty('--fx', `${dx.toFixed(1)}px`);
-    el.style.setProperty('--fy', `${dy.toFixed(1)}px`);
+    el.style.setProperty('--fx', `${endX.toFixed(1)}px`);
+    el.style.setProperty('--fy', `${endY.toFixed(1)}px`);
     el.style.setProperty('--rot', `${(heading + 90).toFixed(2)}deg`);
     if (trail) {
       trail.style.left = `${from[0]}px`; trail.style.top = `${from[1]}px`;
       trail.style.setProperty('--rot', `${heading.toFixed(2)}deg`);
       trail.style.setProperty('--len', `${Math.hypot(dx, dy).toFixed(1)}px`);
     }
+  }
+  // 扎在目标身上的飞刀：刀尖入射角与飞行航向一致，指向命中者。
+  for (const el of arena.querySelectorAll('[data-punch-stuck]')) {
+    const f = punchFx.find(x => x.id === Number(el.dataset.punchStuck));
+    const from = f && center(f.fromId), to = f && center(f.playerId);
+    if (!from || !to) continue;
+    el.style.setProperty('--rot', `${(Math.atan2(to[1] - from[1], to[0] - from[0]) * 180 / Math.PI + 90).toFixed(2)}deg`);
   }
 }
 function render() {
@@ -279,15 +326,18 @@ function render() {
     const age = `${Date.now() - punchFx.find(f => f.id === Number(el.dataset.punch))?.start}ms`;
     el.style.setProperty('--fx-age', age);
     const seat = el.closest('.seat');
-    if (seat && el.classList.contains('hit')) seat.style.setProperty('--fx-age', age);
+    if (seat && (el.classList.contains('hit') || el.classList.contains('stuck'))) seat.style.setProperty('--fx-age', age);
   }
   for (const el of document.querySelectorAll('[data-punch-flight], [data-punch-trail]')) {
     const id = Number(el.dataset.punchFlight ?? el.dataset.punchTrail);
     el.style.setProperty('--fx-age', `${Date.now() - (punchFx.find(f => f.id === id)?.start ?? Date.now())}ms`);
   }
   for (const el of document.querySelectorAll('[data-basic-fx]')) {
-    const id = Number(el.dataset.basicFx);
-    el.style.setProperty('--fx-age', `${Date.now() - (basicFx.find(f => f.id === id)?.start ?? Date.now())}ms`);
+    const age = `${Date.now() - (basicFx.find(f => f.id === Number(el.dataset.basicFx))?.start ?? Date.now())}ms`;
+    el.style.setProperty('--fx-age', age);
+    // 头像层面的次级动画（发力顶起、闪避弹出）随印记同步进度。
+    const seat = el.closest('.seat');
+    if (seat) seat.style.setProperty('--stamp-age', age);
   }
   for (const el of document.querySelectorAll('.taking-damage')) {
     const f = feedback.find(f => f.playerId === el.dataset.id && f.kind === 'damage');
@@ -303,7 +353,7 @@ function showRules(query = '') {
 }
 function showPlayer(id) {
   const p = data.room.players.find(p => p.id === id);
-  show(`<h2>${esc(p.name)}</h2><div class="detail-stats">${Object.entries(BASE_RESOURCE_NAMES).map(([k, name]) => `<span>${esc(name)} ${p.resources[k]}</span>`).join('')}</div><p>生命 ${p.hp} / ${p.maxHp}${p.airborne ? ' · 在空中' : ''}</p><div class="equipment-detail">${p.shields.map(s => `<p>${esc(EQUIPMENT[s.type].name)}${s.type === 'ghost' ? ` · ${s.layers} 层` : ''}</p>`).join('') || '暂无装备'}</div><div class="player-effects">${statusBadges(data.room, p) || '<p class="fine">没有持续状态</p>'}</div><h3>招式库存</h3><div class="detail-stats">${stockEntries(p).map(([key, name]) => `<span>${esc(name)} × ${p.resources[key]}</span>`).join('') || '<p class="fine">暂无招式库存</p>'}</div>`);
+  show(`<h2>${esc(p.name)}</h2><div class="detail-stats">${Object.entries(BASE_RESOURCE_NAMES).map(([k, name]) => `<span>${esc(name)} ${p.resources[k]}</span>`).join('')}</div><p>生命 ${p.hp} / ${p.maxHp}${p.airborne ? ' · 在空中' : ''}</p><div class="equipment-detail">${p.shields.map(s => `<p>${esc(shieldLabel(s))}</p>`).join('') || '暂无装备'}</div><div class="player-effects">${statusBadges(data.room, p) || '<p class="fine">没有持续状态</p>'}</div><h3>招式库存</h3><div class="detail-stats">${stockEntries(p).map(([key, name]) => `<span>${esc(name)} × ${p.resources[key]}</span>`).join('') || '<p class="fine">暂无招式库存</p>'}</div>`);
 }
 async function perform(action) {
   if (busy) return; busy = true;
